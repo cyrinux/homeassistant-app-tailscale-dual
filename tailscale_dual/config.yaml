@@ -1,6 +1,6 @@
 ---
 name: Tailscale Dual
-version: dev
+version: "0.1.0"
 slug: tailscale_dual
 description: Tailscale with an optional second (headscale) tailnet in its own netns
 url: https://github.com/hassio-addons/app-tailscale
