@@ -1,0 +1,26 @@
+#!/command/with-contenv bashio
+# shellcheck shell=bash
+# ==============================================================================
+# Home Assistant Community App: Tailscale (dual tailnet fork)
+# Runs the second tailscaled (headscale) inside the hsnet namespace.
+# ==============================================================================
+
+if ! bashio::config.true "headscale.enabled"; then
+  bashio::log.info "Headscale second tailnet disabled"
+  exec sleep infinity
+fi
+
+declare -a options
+options+=(--state=/data/headscale/tailscaled.state)
+options+=(--statedir=/data/headscale/state)
+options+=(--socket=/data/headscale/tailscaled.sock)
+
+if bashio::config.false "log_upload"; then
+  options+=(--no-logs-no-support)
+fi
+
+options+=("--tun=headscale0")
+port=$(bashio::config "headscale.port")
+options+=("--port=${port}")
+
+exec ip netns exec hsnet /opt/tailscaled "${options[@]}"

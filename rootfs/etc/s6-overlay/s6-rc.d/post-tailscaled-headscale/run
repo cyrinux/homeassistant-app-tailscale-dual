@@ -1,0 +1,52 @@
+#!/command/with-contenv bashio
+# shellcheck shell=bash
+# ==============================================================================
+# Home Assistant Community App: Tailscale (dual tailnet fork)
+# Logs the second (headscale) tailscaled in and configures it.
+# ==============================================================================
+
+if ! bashio::config.true "headscale.enabled"; then
+  exit 0
+fi
+
+SOCK=/data/headscale/tailscaled.sock
+for _ in $(seq 1 120); do
+  [[ -S "${SOCK}" ]] && break
+  sleep 0.5
+done
+
+if [[ ! -S "${SOCK}" ]]; then
+  bashio::log.error "Headscale tailscaled socket not available"
+  exit 1
+fi
+
+login_server=$(bashio::config "headscale.login_server")
+authkey=$(bashio::config "headscale.authkey")
+hostname=$(bashio::config "headscale.hostname")
+
+declare -a options
+options+=("--login-server=${login_server}")
+options+=("--hostname=${hostname}")
+
+if bashio::config.true "headscale.accept_dns"; then
+  options+=(--accept-dns)
+else
+  options+=(--accept-dns=false)
+fi
+if bashio::config.true "headscale.accept_routes"; then
+  options+=(--accept-routes)
+else
+  options+=(--accept-routes=false)
+fi
+tags=$(bashio::config "headscale.advertise_tags | join(\",\")")
+if bashio::var.has_value "${tags}"; then
+  options+=("--advertise-tags=${tags}")
+fi
+if bashio::var.has_value "${authkey}"; then
+  options+=("--auth-key=${authkey}")
+fi
+
+/opt/tailscale --socket="${SOCK}" up "${options[@]}" --reset 2>&1 || true
+
+bashio::log.info "Headscale tailscaled status:"
+/opt/tailscale --socket="${SOCK}" status || true

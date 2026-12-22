@@ -1,0 +1,71 @@
+#!/command/with-contenv bashio
+# shellcheck shell=bash
+# ==============================================================================
+# Home Assistant Community App: Tailscale (dual tailnet fork)
+# Creates the isolated network namespace for the second (headscale) tailnet.
+# ==============================================================================
+
+if ! bashio::config.true "headscale.enabled"; then
+  bashio::log.info "Headscale second tailnet disabled, skipping netns setup"
+  exit 0
+fi
+
+IP=/sbin/ip
+NS=hsnet
+HOSTIF=veth-hs0
+NSIF=veth-hs1
+LANIF=hs-lan0
+LANDEV=$(bashio::network.name)
+LANIP=$(bashio::config "headscale.macvlan_ip")
+HOSTIP=10.200.0.1
+NSIP=10.200.0.2
+
+bashio::log.info "Setting up ${NS} netns (lan device ${LANDEV}, macvlan ip ${LANIP})"
+
+${IP} netns del ${NS} 2>/dev/null || true
+${IP} link del ${HOSTIF} 2>/dev/null || true
+${IP} link del ${LANIF} 2>/dev/null || true
+${IP} netns add ${NS}
+${IP} link add ${HOSTIF} type veth peer name ${NSIF}
+${IP} link set ${NSIF} netns ${NS}
+${IP} link add ${LANIF} link ${LANDEV} type macvlan mode bridge
+${IP} link set ${LANIF} netns ${NS}
+${IP} addr add ${HOSTIP}/30 dev ${HOSTIF}
+${IP} link set ${HOSTIF} up
+${IP} -n ${NS} link set lo up
+${IP} -n ${NS} addr add ${NSIP}/30 dev ${NSIF}
+${IP} -n ${NS} link set ${NSIF} up
+${IP} -n ${NS} link set ${LANIF} up
+${IP} -n ${NS} addr add ${LANIP} dev ${LANIF} 2>/dev/null || true
+${IP} -n ${NS} route add default via ${HOSTIP}
+# /proc/sys is read-only in the add-on container; mount a fresh proc in the ns to set sysctls.
+mkdir -p /tmp/procns
+${IP} netns exec ${NS} sh -c 'mount -t proc proc /tmp/procns 2>/dev/null || true; echo 1 > /tmp/procns/sys/net/ipv4/ip_forward; echo 1 > /tmp/procns/sys/net/ipv6/conf/all/forwarding; umount /tmp/procns 2>/dev/null || true'
+mkdir -p /etc/netns/${NS}
+printf 'nameserver 1.1.1.1\nnameserver 9.9.9.9\n' > /etc/netns/${NS}/resolv.conf
+${IP} route replace 100.64.0.0/10 via ${NSIP}
+
+# Host masquerade for the netns veth subnet
+nft add table ip hsnat 2>/dev/null || true
+nft add chain ip hsnat post "{ type nat hook postrouting priority srcnat; policy accept; }" 2>/dev/null || true
+nft flush chain ip hsnat post 2>/dev/null || true
+nft add rule ip hsnat post ip saddr 10.200.0.0/30 oifname $(bashio::network.name) masquerade 2>/dev/null || true
+nft add rule ip filter FORWARD iifname ${HOSTIF} oifname $(bashio::network.name) accept 2>/dev/null || true
+nft add rule ip filter FORWARD iifname $(bashio::network.name) oifname ${HOSTIF} accept 2>/dev/null || true
+
+# The SaaS tailscaled installs an anti-spoof drop for 100.64.0.0/10 on non-tailscale
+# interfaces. Re-insert an accept for the headscale veth after tailscaled starts.
+nft insert rule ip filter ts-input iifname ${HOSTIF} accept 2>/dev/null || true
+
+# Hairpin inside the netns: SNAT host traffic to the headscale tailscale address on
+# the way out, and DNAT replies back to the host veth, so host->peer traffic works
+# without the peer dropping non-tailnet sources.
+${IP} netns exec ${NS} nft add table ip hsnat 2>/dev/null || true
+${IP} netns exec ${NS} nft add chain ip hsnat post "{ type nat hook postrouting priority srcnat; policy accept; }" 2>/dev/null || true
+${IP} netns exec ${NS} nft flush chain ip hsnat post 2>/dev/null || true
+${IP} netns exec ${NS} nft add rule ip hsnat post ip saddr ${HOSTIP} oifname headscale0 masquerade 2>/dev/null || true
+${IP} netns exec ${NS} nft add table ip hsdnat 2>/dev/null || true
+${IP} netns exec ${NS} nft add chain ip hsdnat pre "{ type nat hook prerouting priority dstnat; policy accept; }" 2>/dev/null || true
+${IP} netns exec ${NS} nft flush chain ip hsdnat pre 2>/dev/null || true
+${IP} netns exec ${NS} nft add rule ip hsdnat pre iifname headscale0 tcp dport 22 dnat ip to ${HOSTIP}:22 2>/dev/null || true
+bashio::log.info "Headscale netns ready"
